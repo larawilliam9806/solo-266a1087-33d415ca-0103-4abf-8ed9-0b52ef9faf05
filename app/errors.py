@@ -66,3 +66,10 @@ class OriginLengthMismatch(RestoreError):
 class OriginChecksumMismatch(RestoreError):
     status_code = 502
     code = "origin_checksum_mismatch"
+
+
+class GuaranteeUnfunded(RestoreError):
+    """The shared balance cannot cover the guarantee being requested."""
+
+    status_code = 507
+    code = "guarantee_unfunded"

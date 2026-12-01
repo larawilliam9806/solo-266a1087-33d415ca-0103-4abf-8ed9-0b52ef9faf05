@@ -9,7 +9,8 @@
 ```
 app/            恢复 API（FastAPI）
   config.py     环境变量配置（清单、近端目录、异地地址、额度）
-  budget.py     共享出网额度账本（预留/结算/归还，整块才可回源）
+  budget.py     共享出网额度账本（预留/结算/归还，保障留存，整块才可回源）
+  guarantee.py  恢复点保障：为近端缺失块各留一次整块回源额度（设置/改保/解除）
   store.py      近端校验、异地流式回源、按 (恢复点, 块) 单飞去重
   errors.py     错误码 → HTTP 状态映射
   main.py       路由与启动校验
@@ -49,7 +50,10 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 | GET | `/restore-points` | 恢复点列表 |
 | GET | `/restore-points/{rp}` | 恢复点详情（每块的 index/length/sha256/file） |
 | GET | `/restore-points/{rp}/blocks/{index}` | 取一块原始字节 |
-| GET | `/budget` | 当前额度：limit / used / reserved / remaining |
+| GET | `/budget` | 当前额度：limit / used / reserved / guaranteed / remaining |
+| GET | `/guarantee` | 当前保障：恢复点、仍有保留的块、保留总字节数 |
+| PUT | `/guarantee` | 设置/改保保障，body `{"restore_point": "<rp>"}` |
+| DELETE | `/guarantee` | 解除保障，未动用额度归还共享余额 |
 | GET | `/healthz` | 存活检查 |
 
 块响应为 `application/octet-stream`，附带头：
@@ -64,6 +68,7 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 | --- | --- | --- |
 | 404 | `restore_point_not_found` / `block_not_found` | 清单里没有该恢复点/块 |
 | 507 | `origin_budget_exhausted` | 余额不足一整块，拒绝新回源 |
+| 507 | `guarantee_unfunded` | 共享余额凑不齐新保障所需的保留额度，原保障保持不变 |
 | 502 | `origin_truncated` / `origin_length_mismatch` / `origin_checksum_mismatch` / `origin_unavailable` | 异地数据不可信或不可达，拒绝交付该块 |
 | 504 | `origin_timeout` | 异地超时 |
 
@@ -91,6 +96,29 @@ python scripts/dev_up.py                          # API :8000，异地源 :9000
 **近端是只读的。** 从异地取到的块只交付、不写回近端目录，避免把恢复介质改脏；
 需要预热近端请在恢复窗口之外单独做。
 
+**恢复点保障（多套数据库同时恢复）。** 值班员可对**一个**恢复点设置保障：
+按设置当时的近端状态，为每个缺失或校验失败的块各留一次整块回源额度。
+- 保留额度从共享余额中划出（`/budget` 的 `guaranteed_bytes`），
+  普通块、重试和未受保障的恢复点都动不到它。
+- 受保障块**第一次**回源时动用为它保留的额度，沿用该次预留结算；
+  重试只能用共享余额。已在回源的块算机会已用掉，设置保障时不再为它保留。
+- 传输照原规则结算：实际读到的字节计费，未用部分归还共享余额；
+  那次保障机会不回补。
+- 改保另一恢复点时，可把原保障尚未动用的额度退回去凑新保障；
+  凑不齐（507 `guarantee_unfunded`）就保留原保障不动。
+- 解除时归还未动用额度；改保/解除/设置在途回源都不受影响。
+- 同一恢复点再次保障时，已用掉机会的块不会重新获得保留。
+- `GET /guarantee` 返回当前恢复点 `restore_point`、仍有保留的块
+  `blocks`（index + length_bytes）及保留总字节数 `retained_bytes`。
+
+```bash
+curl -sS -X PUT http://127.0.0.1:8000/guarantee \
+  -H 'content-type: application/json' \
+  -d '{"restore_point": "rp-daily-2026-11-29"}'
+curl -sS http://127.0.0.1:8000/guarantee
+curl -sS -X DELETE http://127.0.0.1:8000/guarantee
+```
+
 ## 配置
 
 | 变量 | 默认 | 说明 |
@@ -116,7 +144,8 @@ python -m pytest -q
 
 覆盖：清单解析与路径逃逸、额度账本、近端缺块/坏长度/坏摘要回源、
 整块额度门槛和中途余额不足、近端在额度耗尽时仍可读、异地断流/坏块计费与归还、
-同块并发只回源一次、发起请求断开后其余等待者仍成功、共享失败传播、compose/镜像配置。
+同块并发只回源一次、发起请求断开后其余等待者仍成功、共享失败传播、compose/镜像配置、
+保障的设置/查询/改保/解除、受保障块只用一次保留额度、未用额度归还与在途不受影响。
 集成测试会起真实 uvicorn 服务，因此断连、流中断都是真的走 TCP。
 
 ## 故障演练

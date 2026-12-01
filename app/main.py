@@ -7,10 +7,14 @@ Wire protocol (one block per request)::
 The response body is the raw, verified block.  ``X-Block-Source`` says whether
 it came from ``near`` or ``origin``; failures are JSON objects of the form
 ``{"error": {"code": ..., "message": ..., ...}}``.
+
+Guarantees for one chosen restore point are managed through ``GET/PUT/DELETE
+/guarantee``; see ``app.guarantee`` for the exact semantics.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,12 +23,14 @@ from typing import AsyncIterator
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
 
 from common.manifest import BackupManifest, BlockSpec, load_manifest
 
 from .budget import EgressLedger
 from .config import Settings
 from .errors import BlockNotFound, RestoreError, RestorePointNotFound
+from .guarantee import GuaranteeManager
 from .store import NearStore, OriginClient, RestoreService
 
 logger = logging.getLogger(__name__)
@@ -35,7 +41,14 @@ class Runtime:
     settings: Settings
     manifest: BackupManifest
     ledger: EgressLedger
+    guarantees: GuaranteeManager
     service: RestoreService
+
+
+class GuaranteeRequest(BaseModel):
+    """Body of ``PUT /guarantee``.  The restore point is the one to protect."""
+
+    restore_point: str
 
 
 def block_spec_or_404(
@@ -59,17 +72,26 @@ def build_runtime(
     origin_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Runtime:
     ledger = EgressLedger(settings.origin_budget_bytes)
+    near_store = NearStore(settings.near_root)
+    guarantees = GuaranteeManager(
+        ledger=ledger, near_store=near_store, manifest=manifest
+    )
     service = RestoreService(
-        near_store=NearStore(settings.near_root),
+        near_store=near_store,
         ledger=ledger,
         origin=OriginClient(
             settings.origin_base_url,
             timeout_seconds=settings.origin_timeout_seconds,
             transport=origin_transport,
         ),
+        guarantees=guarantees,
     )
     return Runtime(
-        settings=settings, manifest=manifest, ledger=ledger, service=service
+        settings=settings,
+        manifest=manifest,
+        ledger=ledger,
+        guarantees=guarantees,
+        service=service,
     )
 
 
@@ -165,6 +187,42 @@ def create_app(
         except KeyError:
             raise RestorePointNotFound(f"unknown restore point {restore_point!r}")
         return point.to_dict()
+
+    @app.get("/guarantee", tags=["guarantee"])
+    async def get_guarantee(request: Request) -> dict[str, object]:
+        rt = runtime(request)
+        return {"guarantee": rt.guarantees.snapshot(), "budget": rt.ledger.snapshot().to_dict()}
+
+    @app.put("/guarantee", tags=["guarantee"])
+    async def set_guarantee(
+        payload: GuaranteeRequest, request: Request
+    ) -> dict[str, object]:
+        rt = runtime(request)
+        try:
+            rt.manifest.require_restore_point(payload.restore_point)
+        except KeyError:
+            raise RestorePointNotFound(
+                f"unknown restore point {payload.restore_point!r}"
+            )
+        # Block discovery may touch the filesystem; do it off the event loop.
+        candidates = await asyncio.to_thread(
+            rt.guarantees.mismatching_blocks, payload.restore_point
+        )
+        # At the instant the guarantee takes effect, a block already fetching
+        # from the origin has used its chance: it already holds a reservation
+        # from the shared balance.  Such blocks are not set aside again.
+        in_flight = rt.service.in_flight_indices(payload.restore_point)
+        candidates = [c for c in candidates if c.index not in in_flight]
+        result = rt.guarantees.set_guarantee(
+            payload.restore_point, candidates, consumed_indices=in_flight
+        )
+        return {"guarantee": result, "budget": rt.ledger.snapshot().to_dict()}
+
+    @app.delete("/guarantee", tags=["guarantee"])
+    async def clear_guarantee(request: Request) -> dict[str, object]:
+        rt = runtime(request)
+        result = rt.guarantees.clear()
+        return {"guarantee": result, "budget": rt.ledger.snapshot().to_dict()}
 
     @app.get(
         "/restore-points/{restore_point}/blocks/{block_index}", tags=["restore"]

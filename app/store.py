@@ -8,6 +8,9 @@ Semantics implemented here:
 * The origin is consulted only after the egress ledger reserved the *whole*
   block.  If the balance cannot cover one full block the fetch is rejected
   before any bytes leave the box; near-store reads are unaffected.
+* A guaranteed block (see ``app.guarantee``) spends its one set-aside on its
+  first origin fetch and uses that reservation for the transfer.  Later
+  attempts, and every unguaranteed block, can only use the shared balance.
 * Concurrent requests for the same (restore point, block) share one in-flight
   origin fetch.  The fetch is not tied to the request that started it, so a
   disconnecting client cannot cancel it and the remaining waiters still get
@@ -28,7 +31,7 @@ import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
@@ -44,6 +47,9 @@ from .errors import (
     OriginUnavailable,
     QuotaExhausted,
 )
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .guarantee import GuaranteeManager
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +132,14 @@ class SingleFlight:
 
     def __len__(self) -> int:
         return len(self._tasks)
+
+    def indices_for(self, restore_point: str) -> set[int]:
+        """Block indices of ``restore_point`` with an origin fetch in flight."""
+        return {
+            index
+            for (point, index), task in self._tasks.items()
+            if point == restore_point and not task.done()
+        }
 
     def get_or_create(
         self,
@@ -274,15 +288,21 @@ class RestoreService:
         near_store: NearStore,
         ledger: EgressLedger,
         origin: OriginClient,
+        guarantees: GuaranteeManager | None = None,
     ) -> None:
         self.near_store = near_store
         self.ledger = ledger
         self.origin = origin
+        self.guarantees = guarantees
         self._single_flight = SingleFlight()
 
     @property
     def in_flight_fetches(self) -> int:
         return len(self._single_flight)
+
+    def in_flight_indices(self, restore_point: str) -> set[int]:
+        """Blocks of ``restore_point`` whose origin fetch is already running."""
+        return self._single_flight.indices_for(restore_point)
 
     async def get_block(self, restore_point: str, spec: BlockSpec) -> BlockPayload:
         near_body = await asyncio.to_thread(
@@ -304,8 +324,22 @@ class RestoreService:
         # the fetch keeps running and every other waiter still gets the block.
         return await asyncio.shield(task)
 
+    def _reserve_attempt(self, restore_point: str, spec: BlockSpec) -> int | None:
+        """Reserve one whole block, preferring the guarantee's set-aside.
+
+        A guaranteed block's *first* fetch consumes its set-aside.  Because
+        reservation happens synchronously inside the shared fetch task, two
+        concurrent requests for the same block still produce exactly one
+        reservation; the loser is refused instead of overspending.
+        """
+        if self.guarantees is not None:
+            ticket = self.guarantees.reserve_for(restore_point, spec.index, spec.length)
+            if ticket is not None:
+                return ticket
+        return self.ledger.reserve(spec.length)
+
     async def _origin_fetch(self, restore_point: str, spec: BlockSpec) -> bytes:
-        ticket = self.ledger.reserve(spec.length)
+        ticket = self._reserve_attempt(restore_point, spec)
         if ticket is None:
             raise QuotaExhausted(
                 "egress budget cannot cover one full block; refusing origin fetch",
